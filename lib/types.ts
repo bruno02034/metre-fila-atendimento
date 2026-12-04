@@ -64,7 +64,14 @@ export type UndoCandidate = {
   expiresAt: string;
 };
 
+type RotationAgent = Pick<Agent, 'id' | 'name'>;
+
 export type QueueSnapshot = {
+  rotation: {
+    current: RotationAgent | null;
+    next: RotationAgent | null;
+    previous: RotationAgent | null;
+  };
   version: number;
   updatedAt: string;
   businessDate: string;

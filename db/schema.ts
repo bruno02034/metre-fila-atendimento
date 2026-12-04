@@ -46,6 +46,8 @@ export const fixedQueueState = sqliteTable('fixed_queue_state', {
   sequence: integer('sequence').notNull().default(0),
   nextAgentId: text('next_agent_id').references(() => supportAgents.id),
   startedAt: text('started_at').notNull(),
+  activeTurnAgentId: text('active_turn_agent_id'),
+  previousTurnAgentId: text('previous_turn_agent_id'),
 });
 
 export const queuePresence = sqliteTable(
