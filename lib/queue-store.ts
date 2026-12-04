@@ -77,6 +77,8 @@ type CycleRow = {
   cursor_position: number;
   sequence: number;
   next_agent_id: string | null;
+  active_turn_agent_id: string | null;
+  previous_turn_agent_id: string | null;
   started_at: string;
 };
 
@@ -476,7 +478,8 @@ async function reconcileOnce() {
       .first<{ version: number }>(),
     db
       .prepare(
-        `SELECT cursor_position, sequence, next_agent_id, started_at
+        `SELECT cursor_position, sequence, next_agent_id, started_at,
+                active_turn_agent_id, previous_turn_agent_id
          FROM fixed_queue_state WHERE id = 1`,
       )
       .first<CycleRow>(),
@@ -489,24 +492,17 @@ async function reconcileOnce() {
     cycle.cursor_position < agents.length
       ? cycle.cursor_position
       : 0;
-  const { target } = scanAvailable(agents, start);
+  const { target, foundAvailable } = scanAvailable(agents, start);
   const nextId = target?.id ?? OFFICIAL_TEAM[0].id;
-  if (cycle.next_agent_id === nextId) {
+  const activeId = foundAvailable ? nextId : null;
+  if (cycle.next_agent_id === nextId && cycle.active_turn_agent_id === activeId) {
     return false;
   }
 
   const timestamp = nowIso();
   const token = await acquireLock(Number(state.version));
   try {
-    await db.batch([
-      db
-        .prepare(
-          `UPDATE fixed_queue_state
-           SET sequence = sequence + 1, next_agent_id = ?, started_at = ?
-           WHERE id = 1`,
-        )
-        .bind(nextId, timestamp),
-    ]);
+    await displayedTurnUpdateStatement(db, target, 0, timestamp).run();
     return true;
   } finally {
     await releaseLock(token);
@@ -550,7 +546,8 @@ export async function getSnapshot(): Promise<QueueSnapshot> {
       .first<{ version: number; updated_at: string }>(),
     db
       .prepare(
-        `SELECT cursor_position, sequence, next_agent_id, started_at
+        `SELECT cursor_position, sequence, next_agent_id, started_at,
+                active_turn_agent_id, previous_turn_agent_id
            FROM fixed_queue_state WHERE id = 1`,
       )
       .first<CycleRow>(),
@@ -675,7 +672,20 @@ export async function getSnapshot(): Promise<QueueSnapshot> {
     agents[0] ??
     null;
 
+  const current = nextAgent && !eligibilityReason(nextAgent) ? nextAgent : null;
+  const upcoming = current
+    ? scanAvailable(agents, (current.queuePosition + 1) % agents.length)
+    : null;
+  const previous = agents.find((agent) => agent.id === cycleResult?.previous_turn_agent_id);
+  const rotationAgent = (agent: Agent | null | undefined) =>
+    agent ? { id: agent.id, name: agent.name } : null;
+
   return {
+    rotation: {
+      current: rotationAgent(current),
+      next: rotationAgent(upcoming?.foundAvailable ? upcoming.target : null),
+      previous: rotationAgent(previous),
+    },
     version,
     updatedAt: stateResult?.updated_at ?? nowIso(),
     businessDate: date,
@@ -735,13 +745,16 @@ function cycleUpdateStatement(
     .prepare(
       `UPDATE fixed_queue_state
        SET cursor_position = ?, sequence = sequence + 1,
-           next_agent_id = ?, started_at = ?
+           next_agent_id = ?, started_at = ?,
+           previous_turn_agent_id = COALESCE(active_turn_agent_id, previous_turn_agent_id),
+           active_turn_agent_id = ?
        WHERE id = 1`,
     )
     .bind(
       target?.queuePosition ?? safeFallback,
       target?.id ?? OFFICIAL_TEAM[safeFallback].id,
       timestamp,
+      target && !eligibilityReason(target) ? target.id : null,
     );
 }
 
@@ -760,10 +773,16 @@ function displayedTurnUpdateStatement(
   return db
     .prepare(
       `UPDATE fixed_queue_state
-       SET sequence = sequence + 1, next_agent_id = ?, started_at = ?
+       SET sequence = sequence + 1, next_agent_id = ?, started_at = ?,
+           previous_turn_agent_id = COALESCE(active_turn_agent_id, previous_turn_agent_id),
+           active_turn_agent_id = ?
        WHERE id = 1`,
     )
-    .bind(target?.id ?? OFFICIAL_TEAM[safeFallback].id, timestamp);
+    .bind(
+      target?.id ?? OFFICIAL_TEAM[safeFallback].id,
+      timestamp,
+      target && !eligibilityReason(target) ? target.id : null,
+    );
 }
 
 export async function executeCommand(
@@ -942,7 +961,10 @@ export async function executeCommand(
           projected,
           before.turn.cursorPosition,
         );
-        const turnChanged = target?.id !== before.turn.nextAgentId;
+        const turnChanged =
+          target?.id !== before.turn.nextAgentId ||
+          (target && !eligibilityReason(target) ? target.id : null) !==
+            (before.rotation.current?.id ?? null);
         token = await acquireLock(before.version);
         const versionAfter = before.version + 1;
         await db.batch([
